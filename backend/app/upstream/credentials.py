@@ -179,6 +179,11 @@ def _write_container_creds_file(
     if refresh_token:
         node["refreshToken"] = refresh_token
     node["expiresAt"] = int(expires_at.timestamp() * 1000)
+    # The CLI treats an OAuth entry without the inference scope as "Not logged in".
+    # Host files written by hand (e.g. from `claude setup-token`) and a fresh container
+    # file have no scopes, so default to the one scope inference needs.
+    if not node.get("scopes"):
+        node["scopes"] = ["user:inference"]
     existing["claudeAiOauth"] = node
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(existing))

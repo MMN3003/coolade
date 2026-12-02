@@ -16,7 +16,7 @@ DEFAULT_MODELS = [
     dict(
         model_key="claude-sonnet",
         display_name="Claude Sonnet",
-        upstream_model="claude-sonnet",
+        upstream_model="sonnet",
         input_weight=Decimal("3.0"),
         output_weight=Decimal("15.0"),
         cache_read_weight=Decimal("0.3"),
@@ -25,7 +25,7 @@ DEFAULT_MODELS = [
     dict(
         model_key="claude-opus",
         display_name="Claude Opus",
-        upstream_model="claude-opus",
+        upstream_model="opus",
         input_weight=Decimal("15.0"),
         output_weight=Decimal("75.0"),
         cache_read_weight=Decimal("1.5"),
@@ -34,7 +34,7 @@ DEFAULT_MODELS = [
     dict(
         model_key="claude-haiku",
         display_name="Claude Haiku",
-        upstream_model="claude-haiku",
+        upstream_model="haiku",
         input_weight=Decimal("0.6"),
         output_weight=Decimal("3.0"),
         cache_read_weight=Decimal("0.06"),
