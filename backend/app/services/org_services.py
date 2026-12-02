@@ -22,8 +22,6 @@ import time
 from collections import deque
 from typing import Any
 
-import asyncpg
-
 from app.config import get_settings
 from app.models import GrantLevel, Service, ServiceKind
 
@@ -446,76 +444,79 @@ async def mssql_run_query(dsn: str, sql: str, limit: int | None = None) -> dict[
     return out
 
 
-async def _pg_connect(dsn: str) -> asyncpg.Connection:
+async def _pg_connect(dsn: str):
     """Read connection with server-side belt-and-braces: statement timeout AND
-    a read-only session, regardless of what the account itself allows."""
-    return await asyncpg.connect(
-        dsn=dsn,
-        timeout=5,
-        command_timeout=settings.service_sql_timeout_s,
-        server_settings={
-            "statement_timeout": str(settings.service_sql_timeout_s * 1000),
-            "default_transaction_read_only": "on",
-            "application_name": "coolade-svc-gateway",
-        },
+    a read-only session, regardless of what the account itself allows.
+
+    Uses psycopg with client-side parameter binding (ClientCursor), not asyncpg:
+    asyncpg always uses the extended protocol (named prepared statements) and a
+    `client_encoding='utf-8'` startup value, which some Postgres-compatible
+    proxies/poolers in front of org databases reject ("Feature not supported" /
+    syntax error at "UTF"), while psql/JDBC/DBeaver connect fine."""
+    import psycopg
+
+    timeout_ms = settings.service_sql_timeout_s * 1000
+    return await psycopg.AsyncConnection.connect(
+        dsn,
+        connect_timeout=5,
+        autocommit=True,
+        cursor_factory=psycopg.AsyncClientCursor,
+        application_name="coolade-svc-gateway",
+        options=f"-c statement_timeout={timeout_ms} -c default_transaction_read_only=on",
     )
 
 
-async def sql_list_tables(dsn: str) -> dict[str, Any]:
+async def _pg_fetch(dsn: str, sql: str, params: tuple | None = None) -> tuple[list[str], list[tuple]]:
     conn = await _pg_connect(dsn)
     try:
-        rows = await conn.fetch(
-            "SELECT table_schema, table_name FROM information_schema.tables "
-            "WHERE table_type='BASE TABLE' AND table_schema NOT IN ('pg_catalog','information_schema') "
-            "ORDER BY table_schema, table_name"
-        )
-        tables = [
-            r["table_name"] if r["table_schema"] == "public" else f"{r['table_schema']}.{r['table_name']}"
-            for r in rows
-        ]
-        return {"tables": tables, "row_count": len(tables)}
+        async with conn.cursor() as cur:
+            await cur.execute(sql, params)
+            cols = [d.name for d in (cur.description or [])]
+            rows = await cur.fetchall() if cur.description else []
+            return cols, rows
     finally:
         await conn.close()
+
+
+async def sql_list_tables(dsn: str) -> dict[str, Any]:
+    _, rows = await _pg_fetch(
+        dsn,
+        "SELECT table_schema, table_name FROM information_schema.tables "
+        "WHERE table_type='BASE TABLE' AND table_schema NOT IN ('pg_catalog','information_schema') "
+        "ORDER BY table_schema, table_name",
+    )
+    tables = [name if schema == "public" else f"{schema}.{name}" for schema, name in rows]
+    return {"tables": tables, "row_count": len(tables)}
 
 
 async def sql_describe_table(dsn: str, table: str) -> dict[str, Any]:
     schema, _, name = table.rpartition(".")
     schema = schema or "public"
-    conn = await _pg_connect(dsn)
-    try:
-        rows = await conn.fetch(
-            "SELECT column_name, data_type, is_nullable FROM information_schema.columns "
-            "WHERE table_schema=$1 AND table_name=$2 ORDER BY ordinal_position",
-            schema,
-            name,
-        )
-        if not rows:
-            return {"error": f"جدول {table} یافت نشد یا این اکانت به آن دسترسی ندارد.", "row_count": 0}
-        return {
-            "columns": [
-                {"name": r["column_name"], "type": r["data_type"], "nullable": r["is_nullable"] == "YES"}
-                for r in rows
-            ],
-            "row_count": len(rows),
-        }
-    finally:
-        await conn.close()
+    _, rows = await _pg_fetch(
+        dsn,
+        "SELECT column_name, data_type, is_nullable FROM information_schema.columns "
+        "WHERE table_schema=%s AND table_name=%s ORDER BY ordinal_position",
+        (schema, name),
+    )
+    if not rows:
+        return {"error": f"جدول {table} یافت نشد یا این اکانت به آن دسترسی ندارد.", "row_count": 0}
+    return {
+        "columns": [{"name": c, "type": ty, "nullable": nu == "YES"} for c, ty, nu in rows],
+        "row_count": len(rows),
+    }
 
 
 async def sql_run_query(dsn: str, sql: str, limit: int | None = None) -> dict[str, Any]:
     cleaned = clean_read_sql(sql)
     limit = limit or settings.service_sql_row_limit
     # Wrapping (legal for SELECT and WITH subqueries in PG) bounds the result
-    # server-side; +1 row detects truncation honestly.
+    # server-side; +1 row detects truncation honestly. No params are passed, so
+    # a literal "%" in the SQL is sent as-is.
     wrapped = f"SELECT * FROM ({cleaned}) AS _coolade_sub LIMIT {limit + 1}"
-    conn = await _pg_connect(dsn)
-    try:
-        records = await conn.fetch(wrapped)
-    finally:
-        await conn.close()
+    cols, records = await _pg_fetch(dsn, wrapped)
     truncated = len(records) > limit
     records = records[:limit]
-    rows = [{k: _jsonable(v) for k, v in dict(r).items()} for r in records]
+    rows = [{c: _jsonable(v) for c, v in zip(cols, rec)} for rec in records]
     out: dict[str, Any] = {"rows": rows, "row_count": len(rows), "sql_executed": cleaned}
     if truncated:
         out["truncated"] = True
@@ -659,11 +660,7 @@ async def test_connection(service_kind: ServiceKind, conn: str) -> tuple[bool, s
 
                 await asyncio.to_thread(_mssql_fetch, _mssql_params(conn), ["SELECT 1"])
                 return True, "اتصال اس‌کیوال‌سرور برقرار شد (SELECT 1 موفق)."
-            c = await _pg_connect(conn)
-            try:
-                await c.fetchval("SELECT 1")
-            finally:
-                await c.close()
+            await _pg_fetch(conn, "SELECT 1")
             return True, "اتصال برقرار شد (SELECT 1 موفق)."
         if service_kind == ServiceKind.files:
             res = await files_list_dir(conn, "")
